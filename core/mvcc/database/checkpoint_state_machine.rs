@@ -817,6 +817,18 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
                 }
                 self.lock_states.blocking_checkpoint_lock_held = true;
 
+                // CheckpointStateMachine::new copied durable_txid_max before
+                // this checkpoint owned the checkpoint lock. Another checkpoint
+                // can insert or delete B-tree cells for committed MVCC
+                // table/index row versions while this one waits. Reload
+                // durable_txid_max now so collect_committed_table_row_versions
+                // and collect_committed_index_row_versions skip row versions
+                // whose B-tree insert/delete has already been written by that
+                // checkpoint.
+                let durable_tx_max = self.mvstore.durable_txid_max.load(Ordering::SeqCst);
+                self.durable_txid_max_old = NonZeroU64::new(durable_tx_max);
+                self.durable_txid_max_new = durable_tx_max;
+
                 self.collect_committed_table_row_versions();
                 tracing::info!("Collected {} committed versions", self.write_set.len());
 

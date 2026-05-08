@@ -135,6 +135,45 @@ fn mvcc_active_write_tx_blocks_vacuum_gate() {
     db.mvcc_store.release_vacuum_gate();
 }
 
+/// Regression protected:
+///
+/// `CheckpointStateMachine::new` copied `durable_txid_max` before the checkpoint
+/// owned the checkpoint lock. If `durable_txid_max` changed from 0 to 123 before
+/// `AcquireLock` ran, `collect_committed_table_row_versions` and
+/// `collect_committed_index_row_versions` still used 0. That made the
+/// checkpoint push B-tree insert/delete entries for row versions whose
+/// begin/end timestamps were already at or below 123.
+#[test]
+fn checkpoint_refreshes_durable_boundary_after_lock() {
+    let db = MvccTestDb::new();
+    let pager = db.conn.pager.load().clone();
+    let mut checkpoint_sm = CheckpointStateMachine::new(
+        pager,
+        db.mvcc_store.clone(),
+        db.conn.clone(),
+        true,
+        db.conn.get_sync_mode(),
+    );
+
+    // Stand in for a completed checkpoint that advanced the durable MVCC
+    // timestamp after this state machine was constructed.
+    db.mvcc_store.durable_txid_max.store(123, Ordering::SeqCst);
+
+    // AcquireLock must copy 123 into durable_txid_max_old before the checkpoint
+    // scans table and index row versions.
+    match checkpoint_sm.step(&()).unwrap() {
+        TransitionResult::Continue => {}
+        _ => panic!("expected checkpoint to acquire lock without IO"),
+    }
+
+    let (old_boundary, new_boundary) = checkpoint_sm.checkpoint_bounds_for_test();
+    assert_eq!(old_boundary, Some(123));
+    assert!(
+        new_boundary >= 123,
+        "checkpoint must not compute a new boundary below the refreshed durable boundary: {new_boundary}"
+    );
+}
+
 #[test]
 fn mvcc_vacuum_gate_blocks_new_read_and_write_tx() {
     let db = MvccTestDb::new();
@@ -2255,6 +2294,127 @@ fn test_meta_checkpoint_case_10_metadata_upsert_is_atomic_with_pager_commit() {
         meta[0][0].as_int().unwrap() >= 1,
         "expected metadata boundary to persist with pager commit"
     );
+}
+
+/// Regression protected:
+///
+/// The first checkpoint deletes table row `id = 1` and the unique-index key
+/// `('gone', 1)` from the pager B-tree, commits that pager transaction, and
+/// stores the new timestamp in `durable_txid_max`. Then WAL restart returns
+/// `Busy`, so checkpoint cleanup has not removed the in-memory tombstones.
+///
+/// The second checkpoint is constructed before the first checkpoint commits the
+/// pager transaction. Without the lock-time `durable_txid_max` reload, that
+/// second checkpoint scans row versions using the stale timestamp and calls the
+/// B-tree index delete for `('gone', 1)` again. The key is already gone, so the
+/// delete fails with `MVCC delete: rowid ... not found`.
+#[test]
+fn checkpoint_waiter_refreshes_boundary_after_previous_checkpoint_failed_post_commit() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT UNIQUE)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 'gone')").unwrap();
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    // This creates MVCC tombstones for table row id=1 and unique-index key
+    // ('gone', 1). The next checkpoint must delete both from the B-tree.
+    conn.execute("DELETE FROM t WHERE id = 1").unwrap();
+
+    let mvcc_store = db.get_mvcc_store();
+    let pager = conn.pager.load().clone();
+    // Both checkpoint state machines copy durable_txid_max before the first
+    // checkpoint commits the B-tree deletes for row id=1 and ('gone', 1).
+    let mut first_checkpoint = CheckpointStateMachine::new(
+        pager.clone(),
+        mvcc_store.clone(),
+        conn.clone(),
+        true,
+        conn.get_sync_mode(),
+    );
+    let mut waiting_checkpoint = CheckpointStateMachine::new(
+        pager.clone(),
+        mvcc_store.clone(),
+        conn.clone(),
+        true,
+        conn.get_sync_mode(),
+    );
+
+    // Drive the first checkpoint until it has committed the B-tree deletes to
+    // the pager and stored the new durable_txid_max, but before it restarts WAL.
+    let mut reached_wal_checkpoint = false;
+    for _ in 0..50_000 {
+        if first_checkpoint.state_for_test() == CheckpointState::CheckpointWal {
+            reached_wal_checkpoint = true;
+            break;
+        }
+        match first_checkpoint.step(&()).unwrap() {
+            TransitionResult::Io(io) => io.wait(pager.io.as_ref()).unwrap(),
+            TransitionResult::Continue => {}
+            TransitionResult::Done(_) => {
+                panic!("checkpoint finished before the WAL checkpoint phase")
+            }
+        }
+    }
+    assert!(
+        reached_wal_checkpoint,
+        "expected checkpoint to reach the WAL checkpoint phase"
+    );
+
+    let durable_boundary = mvcc_store.durable_txid_max.load(Ordering::SeqCst);
+    assert!(
+        durable_boundary > 0,
+        "pager commit should have advanced the durable boundary"
+    );
+
+    // Database::_init calls pager.begin_read_tx before reading page 1. Take that
+    // WAL read mark directly so WAL restart returns Busy after the checkpoint
+    // backfills the delete frames.
+    let raw_reader = db.connect();
+    let raw_reader_pager = raw_reader.pager.load().clone();
+    raw_reader_pager.begin_read_tx().unwrap();
+
+    let mut saw_busy = false;
+    for _ in 0..50_000 {
+        match first_checkpoint.step(&()) {
+            Ok(TransitionResult::Io(io)) => io.wait(pager.io.as_ref()).unwrap(),
+            Ok(TransitionResult::Continue) => {}
+            Ok(TransitionResult::Done(_)) => {
+                panic!("checkpoint should be blocked by the raw WAL reader")
+            }
+            Err(err) => {
+                assert!(
+                    matches!(err, LimboError::Busy),
+                    "expected Busy from WAL restart, got {err:?}"
+                );
+                saw_busy = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_busy, "expected checkpoint to return Busy");
+
+    // Let the waiting checkpoint acquire the checkpoint lock. Without the
+    // durable_txid_max reload in AcquireLock, it uses the timestamp copied at
+    // construction and calls the B-tree delete for ('gone', 1) again.
+    raw_reader_pager.end_read_tx();
+    raw_reader.close().unwrap();
+
+    let mut finished_waiting_checkpoint = false;
+    for _ in 0..50_000 {
+        match waiting_checkpoint.step(&()).unwrap() {
+            TransitionResult::Io(io) => io.wait(pager.io.as_ref()).unwrap(),
+            TransitionResult::Continue => {}
+            TransitionResult::Done(_) => {
+                finished_waiting_checkpoint = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        finished_waiting_checkpoint,
+        "waiting checkpoint should finish after the raw WAL reader is gone"
+    );
+    assert!(get_rows(&conn, "SELECT id, v FROM t ORDER BY id").is_empty());
 }
 
 /// What this test checks: Auto-checkpoint post-commit failure does not invalidate committed transaction visibility on restart.
