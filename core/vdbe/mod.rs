@@ -192,6 +192,20 @@ enum CommitState {
     },
 }
 
+impl CommitState {
+    fn cleanup_checkpoint_state(&mut self) {
+        match self {
+            CommitState::CommittingMvcc { state_machine } => {
+                state_machine.inner_mut().cleanup_checkpoint_state()
+            }
+            CommitState::CommittingAttachedMvcc { state_machine, .. } => {
+                state_machine.inner_mut().cleanup_checkpoint_state()
+            }
+            CommitState::Ready | CommitState::Committing | CommitState::CommittingAttached => {}
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Register {
     Value(Value),
@@ -811,6 +825,7 @@ impl ProgramState {
         self.json_cache.clear();
 
         // Reset state machines
+        self.commit_state.cleanup_checkpoint_state();
         self.active_op_state.clear();
         self.seek_state = OpSeekState::Start;
         self.current_collation = None;
@@ -1514,6 +1529,7 @@ impl Program {
                 }
                 if let Some(err) = io.get_error() {
                     if pager.is_checkpointing() {
+                        state.commit_state.cleanup_checkpoint_state();
                         // Wrap IO errors that occurred during checkpointing in CheckpointFailed error,
                         // so that abort() knows not to try to rollback the transaction, because the transaction
                         // is already durable in the WAL and hence committed.
@@ -2168,6 +2184,7 @@ impl Program {
         }
 
         let mut abort_error: Option<LimboError> = None;
+        state.commit_state.cleanup_checkpoint_state();
 
         // VACUUM (and VACUUM INTO) state can own internal helper statements whose drop path
         // releases nested guards. Clean it before checking whether this program
